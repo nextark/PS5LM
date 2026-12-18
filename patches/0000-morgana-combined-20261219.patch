@@ -946,7 +946,7 @@ index f19bd27c4..b7060a698 100644
  //
  // - set logits
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index b40eb5535..578c0193c 100644
+index b40eb5535..3ccb4958c 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -215,6 +215,12 @@ struct common_speculative_impl {
@@ -1020,7 +1020,7 @@ index b40eb5535..578c0193c 100644
 +    // batch rows live in [0, n_batch_tgt); per-seq ping-pong rows live in [n_batch_tgt + 2*seq_id + {0,1}]
 +    std::vector<int32_t> pending_h_dev_row;
 +    std::vector<int32_t> last_h_dev_row;
-+
+ 
 +    struct deferred_tok {
 +        llama_token id;
 +        llama_pos   pos;
@@ -1029,7 +1029,7 @@ index b40eb5535..578c0193c 100644
 +    std::vector<std::vector<deferred_tok>> deferred_verify;
 +    std::vector<std::vector<deferred_tok>> pending_catchup;
 +    std::vector<int32_t>                   deferred_h0_row;
- 
++
 +    std::vector<int32_t> i_last;
      std::vector<int32_t> i_batch_beg;
      std::vector<int32_t> i_batch_end;
@@ -1610,6 +1610,23 @@ index b40eb5535..578c0193c 100644
  bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
      bool result = true;
  
+@@ -3580,6 +3849,16 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
+     }
+ }
+ 
++void common_speculative_clear_state(common_speculative * spec, llama_seq_id seq_id) {
++    if (spec == nullptr) {
++        return;
++    }
++
++    for (auto & impl : spec->impls) {
++        impl->clear_state(seq_id);
++    }
++}
++
+ void common_speculative_print_stats(const common_speculative * spec) {
+     if (spec == nullptr) {
+         return;
 diff --git a/common/speculative.h b/common/speculative.h
 index 949114f35..a393a6b77 100644
 --- a/common/speculative.h
@@ -1664,6 +1681,90 @@ index afb86338a..85430dbbb 100644
      GGML_API void ggml_backend_tensor_memset(      struct ggml_tensor * tensor,     uint8_t value, size_t offset, size_t size);
  
      GGML_API void ggml_backend_synchronize(ggml_backend_t backend);
+diff --git a/ggml/include/ggml-rpc.h b/ggml/include/ggml-rpc.h
+index 062d5004e..1906ea57f 100644
+--- a/ggml/include/ggml-rpc.h
++++ b/ggml/include/ggml-rpc.h
+@@ -35,6 +35,79 @@ GGML_BACKEND_API void ggml_backend_rpc_start_server(
+ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_rpc_reg(void);
+ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_rpc_add_server(const char * endpoint);
+ 
++// PS5LM device parking: a client keeps the state of a conversation in files on
++// the worker's own storage (ggml-rpc/park.h) instead of fetching it. A key is a
++// folder; each file in it is written once, in order, and exists only once whole.
++// A worker says in its HELLO answer whether it takes these.
++#define GGML_RPC_PARK_KEY_SIZE  96
++#define GGML_RPC_PARK_FILE_SIZE 32
++#define GGML_RPC_PARK_MAX_DATA  (8u << 20) // the most bytes one command carries either way
++
++enum ggml_rpc_park_op {
++    GGML_RPC_PARK_STAT = 1,     // -> v: free bytes on the disk, bytes parked, the cap, keys
++    GGML_RPC_PARK_LIST,         // arg: first key; size: room in bytes -> ggml_rpc_park_key_entry[]; v: entries, keys in all
++    GGML_RPC_PARK_LIST_FILES,   // key; arg: first file; size: room -> ggml_rpc_park_file_entry[]; v: entries, files in all
++    GGML_RPC_PARK_DELETE,       // key, file ("" = the whole key) -> v: bytes freed, 1 if it was there
++    GGML_RPC_PARK_WRITE_BEGIN,  // key, file; size: bytes to come (to make room) -> v: keys dropped to make room
++    GGML_RPC_PARK_WRITE_TENSOR, // tensor, offset, size: appends that range of the tensor
++    GGML_RPC_PARK_WRITE_DATA,   // size + that many bytes: appends them
++    GGML_RPC_PARK_WRITE_COMMIT, // the file takes its name -> v: its size, its checksum
++    GGML_RPC_PARK_WRITE_ABORT,
++    GGML_RPC_PARK_READ_BEGIN,   // key, file; offset: where to start -> v: the file's size
++    GGML_RPC_PARK_READ_TENSOR,  // tensor, offset, size: the next size bytes go to that range of the tensor
++    GGML_RPC_PARK_READ_DATA,    // size -> the next size bytes
++    GGML_RPC_PARK_READ_END,     // -> v: bytes read, their checksum
++};
++
++enum ggml_rpc_park_status {
++    GGML_RPC_PARK_OK = 0,
++    GGML_RPC_PARK_BAD,        // a bad name, tensor or order of commands
++    GGML_RPC_PARK_NOT_FOUND,
++    GGML_RPC_PARK_IO,
++    GGML_RPC_PARK_NO_SPACE,   // over the cap or the disk is full, with nothing left to drop
++    GGML_RPC_PARK_NO_WRITER,  // a console without its file writer
++    GGML_RPC_PARK_SHORT,      // the file ends before the bytes asked for
++};
++
++struct ggml_rpc_park_req {
++    uint32_t op;
++    uint32_t flags;
++    char     key[GGML_RPC_PARK_KEY_SIZE];
++    char     file[GGML_RPC_PARK_FILE_SIZE];
++    uint64_t offset;
++    uint64_t size;
++    uint64_t arg;
++};
++
++struct ggml_rpc_park_rsp {
++    int32_t  status;
++    uint32_t pad;
++    uint64_t v[4];
++    char     msg[160];
++};
++
++struct ggml_rpc_park_key_entry {
++    char     key[GGML_RPC_PARK_KEY_SIZE];
++    uint64_t bytes;
++    uint32_t n_files;
++    uint32_t pad;
++    int64_t  mtime;   // its last use, seconds since 1970
++};
++
++struct ggml_rpc_park_file_entry {
++    char     file[GGML_RPC_PARK_FILE_SIZE];
++    uint64_t bytes;
++    int64_t  mtime;
++};
++
++// One command to the worker that holds `tensor`, or with no tensor to `endpoint`.
++// False when that worker has no parking (an older worker, or none set up) or the
++// request cannot be sent as it is; otherwise rsp holds the worker's answer.
++// data_in: the bytes of WRITE_DATA; data_out: room for req->size bytes (READ_DATA, LIST, LIST_FILES).
++GGML_BACKEND_API bool ggml_backend_rpc_park(const char * endpoint, const struct ggml_tensor * tensor,
++                                            const struct ggml_rpc_park_req * req, const void * data_in,
++                                            void * data_out, struct ggml_rpc_park_rsp * rsp);
++
+ #ifdef  __cplusplus
+ }
+ #endif
 diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
 index 545880b06..d0fcbec06 100644
 --- a/ggml/src/ggml-backend-impl.h
@@ -2025,10 +2126,196 @@ index 297834001..ecc247693 100644
  
  static ggml_guid_t ggml_backend_cpu_guid(void) {
 diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
-index e4a84cb0c..127b964c1 100644
+index e4a84cb0c..5285f1f2f 100644
 --- a/ggml/src/ggml-rpc/ggml-rpc.cpp
 +++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
-@@ -994,6 +994,9 @@ static ggml_backend_buffer_i ggml_backend_rpc_buffer_interface = {
+@@ -16,6 +16,7 @@
+ #include <condition_variable>
+ #include <future>
+ #include <memory>
++#include <list>
+ #include <mutex>
+ #include <unordered_map>
+ #include <unordered_set>
+@@ -25,8 +26,16 @@
+ #include <algorithm>
+ #include <atomic>
+ 
++#include "park.h"
++
+ namespace fs = std::filesystem;
+ 
++// PS5LM: a PS5 title's own writes to /data slow to about 1.2 MB/s after 2 GB, so
++// the title writes the cache's files through ftpsrv (ps5/app/rpc_cache_writer.cpp):
++// 1 written, 0 failed, -1 not cached this time (the title says why, once). Other
++// builds do not define it and write the files themselves.
++extern "C" __attribute__((weak)) int ps5lm_rpc_cache_write(const char * path, const void * data, size_t size);
++
+ // macro for nicer error messages on server crash
+ #define RPC_STATUS_ASSERT(x) if (!(x)) GGML_ABORT("Remote RPC server crashed or returned malformed response")
+ 
+@@ -78,6 +87,8 @@ enum rpc_cmd {
+     RPC_CMD_COMM_INIT,
+     RPC_CMD_COMM_ALLREDUCE,
+     RPC_CMD_COMM_FREE,
++    RPC_CMD_GRAPH_FREE,
++    RPC_CMD_PARK,
+     RPC_CMD_NONE,
+     RPC_CMD_COUNT,
+ };
+@@ -109,6 +120,8 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
+         case RPC_CMD_COMM_INIT:         return "COMM_INIT";
+         case RPC_CMD_COMM_ALLREDUCE:    return "COMM_ALLREDUCE";
+         case RPC_CMD_COMM_FREE:         return "COMM_FREE";
++        case RPC_CMD_GRAPH_FREE:        return "GRAPH_FREE";
++        case RPC_CMD_PARK:              return "PARK";
+         case RPC_CMD_NONE:              return "NONE";
+         default:                        return "UNKNOWN";
+     }
+@@ -121,6 +134,23 @@ const size_t HASH_THRESHOLD = 10 * 1024 * 1024;
+ // so that both sides clear their caches at the same point in the message stream
+ const size_t GRAPH_CACHE_MAX = 1024;
+ 
++// PS5LM: a server keeps every graph it is sent (tensors and all, some MiB for a
++// large model) until GRAPH_CACHE_MAX of them have come, and a client sends a new
++// one for each prompt batch whose shape differs from the last: a worker lost
++// about 4 MiB per batch read, up to 4 GiB. A server that sets this bit in the
++// flags byte of its HELLO answer (rpc_dispatcher_flags counts up from bit 0, the
++// PS5LM bits down from bit 7; 0 from a server without the patch) takes
++// RPC_CMD_GRAPH_FREE, and a client that sees it keeps only the GRAPH_CACHE_KEEP
++// graphs it used last on each device and tells the server to free the others.
++// Either side alone behaves as before.
++const uint8_t RPC_FEATURE_GRAPH_FREE = 1 << 6;
++const size_t  GRAPH_CACHE_KEEP       = 8;
++
++// PS5LM: a server that sets this bit takes RPC_CMD_PARK (ggml-rpc.h, park.h): it
++// has a folder for parked state. A client sends the command only to such a server,
++// as an older one drops a client that sends a command it does not know.
++const uint8_t RPC_FEATURE_PARK = 1 << 7;
++
+ struct rpc_msg_hello_req {
+     uint8_t conn_caps[RPC_CONN_CAPS_SIZE];
+ };
+@@ -245,6 +275,18 @@ struct rpc_msg_graph_recompute_req {
+     uint64_t uid;
+ };
+ 
++struct rpc_msg_graph_free_req {
++    uint32_t device;
++    uint64_t uid;
++};
++
++// followed by req.size bytes for GGML_RPC_PARK_WRITE_DATA; answered with a
++// ggml_rpc_park_rsp, followed by req.size bytes for READ_DATA, LIST and LIST_FILES
++struct rpc_msg_park_req {
++    ggml_rpc_park_req req;
++    rpc_tensor        tensor;
++};
++
+ struct rpc_msg_get_tensor_2d_req {
+     rpc_tensor tensor;
+     uint64_t offset;
+@@ -536,6 +578,9 @@ public:
+ 
+     ~rpc_dispatcher();
+ 
++    // the server takes RPC_CMD_PARK
++    bool park = false;
++
+ private:
+     struct rpc_msg {
+         rpc_cmd                       cmd;
+@@ -562,6 +607,9 @@ private:
+     socket_ptr    sock;
+ 
+     rpc_dispatcher_flags flags = {};
++    // with graph_free: the same uids, most recently computed first
++    std::unordered_map<uint32_t, std::list<uint64_t>> graph_lru;
++    bool graph_free = false;
+ 
+     std::atomic_uint busy_spin_users = 0;
+     std::atomic_bool running;
+@@ -665,6 +713,8 @@ bool rpc_dispatcher::start(const std::string & endpoint) {
+         LOG_ERROR("RPC handshake failed for %s\n", endpoint.c_str());
+         return false;
+     }
++    graph_free = (flags & RPC_FEATURE_GRAPH_FREE) != 0 && std::getenv("GGML_RPC_NO_GRAPH_FREE") == nullptr;
++    park = (flags & RPC_FEATURE_PARK) != 0;
+     LOG_DBG("[%s] connected to %s\n", __func__, endpoint.c_str());
+     running = true;
+     thread = std::thread(rpc_dispatcher_trampoline, this);
+@@ -865,7 +915,27 @@ static bool rpc_use_hash_cache(const rpc_dispatcher & dispatcher, const ggml_ten
+     return dispatcher.get_send_tensor_hash() && size > HASH_THRESHOLD && tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+ }
+ 
++// PS5LM context study 2026-11-14: split large tensor reads and writes into pieces. The RPC server receives every
++// SET_TENSOR into one heap buffer of the message size and builds every GET_TENSOR answer in one, so a 128 MiB
++// attention mask or an 85 MiB KV layer read needs that much spare memory on the worker at once. Pieces of at most
++// GGML_RPC_CHUNK_MB MiB (default 8, 0 = off) bound it. Client side only; the server sees ordinary smaller requests.
++// Weights that take the hash-cache path are not split.
++static size_t rpc_chunk_bytes() {
++    static const size_t v = [] {
++        const char * e = getenv("GGML_RPC_CHUNK_MB");
++        const long mb = e ? atol(e) : 8;
++        return mb > 0 ? (size_t) mb << 20 : (size_t) 0;
++    }();
++    return v;
++}
++
+ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
++    if (const size_t chunk = rpc_chunk_bytes(); chunk && size > chunk && !rpc_use_hash_cache(*((ggml_backend_rpc_buffer_context *) buffer->context)->dispatcher, tensor, size)) {
++        for (size_t o = 0; o < size; o += chunk) {
++            ggml_backend_rpc_buffer_set_tensor(buffer, tensor, (const char *) data + o, offset + o, std::min(chunk, size - o));
++        }
++        return;
++    }
+     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
+     rpc_tensor rpc_tensor = serialize_tensor(tensor);
+     uint8_t cache_flag = 0;
+@@ -894,6 +964,14 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
+ 
+ static void ggml_backend_rpc_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data,
+         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
++    if (const size_t chunk = rpc_chunk_bytes(); chunk && size*n_copies > chunk && n_copies > 1) {
++        const size_t per = std::max<size_t>(1, chunk/size);
++        for (size_t i = 0; i < n_copies; i += per) {
++            ggml_backend_rpc_buffer_set_tensor_2d(buffer, tensor, (const char *) data + i*stride_data, offset + i*stride_tensor,
++                    size, std::min(per, n_copies - i), stride_tensor, stride_data);
++        }
++        return;
++    }
+     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
+     rpc_tensor rpc_tensor = serialize_tensor(tensor);
+     LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s, n_copies: %zu, stride: %zu\n", __func__,
+@@ -916,6 +994,14 @@ static void ggml_backend_rpc_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
+ 
+ static void ggml_backend_rpc_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data,
+         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
++    if (const size_t chunk = rpc_chunk_bytes(); chunk && size*n_copies > chunk && n_copies > 1) {
++        const size_t per = std::max<size_t>(1, chunk/size);
++        for (size_t i = 0; i < n_copies; i += per) {
++            ggml_backend_rpc_buffer_get_tensor_2d(buffer, tensor, (char *) data + i*stride_data, offset + i*stride_tensor,
++                    size, std::min(per, n_copies - i), stride_tensor, stride_data);
++        }
++        return;
++    }
+     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
+     LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s, n_copies: %zu, stride: %zu\n", __func__,
+              rpc_log_format_tensor(tensor).c_str(), offset, rpc_log_format_size(size).c_str(), n_copies, stride_tensor);
+@@ -937,6 +1023,12 @@ static void ggml_backend_rpc_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
+ }
+ 
+ static void ggml_backend_rpc_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
++    if (const size_t chunk = rpc_chunk_bytes(); chunk && size > chunk) {
++        for (size_t o = 0; o < size; o += chunk) {
++            ggml_backend_rpc_buffer_get_tensor(buffer, tensor, (char *) data + o, offset + o, std::min(chunk, size - o));
++        }
++        return;
++    }
+     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
+     LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(), offset,
+              rpc_log_format_size(size).c_str());
+@@ -994,6 +1086,9 @@ static ggml_backend_buffer_i ggml_backend_rpc_buffer_interface = {
      /* .set_tensor_n    = */ NULL,
      /* .get_tensor_n    = */ NULL,
      /* .cpy_tensor_n    = */ NULL,
@@ -2038,7 +2325,69 @@ index e4a84cb0c..127b964c1 100644
  };
  
  static const char * ggml_backend_rpc_buffer_type_name(ggml_backend_buffer_type_t buft) {
-@@ -1342,6 +1345,10 @@ static ggml_backend_i ggml_backend_rpc_interface = {
+@@ -1175,6 +1270,12 @@ static void ggml_backend_rpc_free(ggml_backend_t backend) {
+ }
+ 
+ static void ggml_backend_rpc_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
++    if (const size_t chunk = rpc_chunk_bytes(); chunk && size > chunk && !rpc_use_hash_cache(*((ggml_backend_rpc_context *) backend->context)->dispatcher, tensor, size)) {
++        for (size_t o = 0; o < size; o += chunk) {
++            ggml_backend_rpc_set_tensor_async(backend, tensor, (const char *) data + o, offset + o, std::min(chunk, size - o));
++        }
++        return;
++    }
+     ggml_backend_rpc_context * ctx = (ggml_backend_rpc_context *)backend->context;
+     rpc_tensor rpc_tensor = serialize_tensor(tensor);
+     uint8_t cache_flag = 0;
+@@ -1203,6 +1304,12 @@ static void ggml_backend_rpc_set_tensor_async(ggml_backend_t backend, ggml_tenso
+ }
+ 
+ static void ggml_backend_rpc_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
++    if (const size_t chunk = rpc_chunk_bytes(); chunk && size > chunk) {
++        for (size_t o = 0; o < size; o += chunk) {
++            ggml_backend_rpc_get_tensor_async(backend, tensor, (char *) data + o, offset + o, std::min(chunk, size - o));
++        }
++        return;
++    }
+     ggml_backend_rpc_context * ctx = (ggml_backend_rpc_context *)backend->context;
+     LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(), offset,
+              rpc_log_format_size(size).c_str());
+@@ -1274,6 +1381,27 @@ void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph)
+     auto & device_graph_uids = graph_uids[device];
+     bool reuse = cgraph->uid != 0 && device_graph_uids.count(cgraph->uid) > 0;
+     LOG_DBG("[%s] device: %u, uid: %" PRIu64 ", n_nodes: %u, reuse: %s\n", __func__, device, cgraph->uid, cgraph->n_nodes, reuse ? "yes" : "no");
++    if (graph_free && cgraph->uid != 0) {
++        // the graphs used last stay on the server, and it frees the one this pushes out
++        auto & lru = graph_lru[device];
++        lru.remove(cgraph->uid);
++        lru.push_front(cgraph->uid);
++        // GGML_RPC_GRAPH_KEEP: how many the worker keeps for this client (default GRAPH_CACHE_KEEP, at least 1).
++        // Each is a copy of the graph with all its tensors on the worker (about 4 MiB for a 27B model).
++        static const size_t keep = [] {
++            const char * e = getenv("GGML_RPC_GRAPH_KEEP");
++            const long v = e ? atol(e) : 0;
++            return v > 0 ? (size_t) v : GRAPH_CACHE_KEEP;
++        }();
++        while (lru.size() > keep) {
++            auto request = std::make_shared<rpc_msg_graph_free_req>();
++            request->device = device;
++            request->uid    = lru.back();
++            device_graph_uids.erase(lru.back());
++            lru.pop_back();
++            send_async(RPC_CMD_GRAPH_FREE, request, sizeof(*request));
++        }
++    }
+     if (reuse) {
+         auto request = std::make_shared<rpc_msg_graph_recompute_req>();
+         request->device = device;
+@@ -1285,6 +1413,7 @@ void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph)
+                 LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\n",
+                         __func__, device, device_graph_uids.size());
+                 device_graph_uids.clear();
++                graph_lru[device].assign(1, cgraph->uid);
+             }
+             device_graph_uids.insert(cgraph->uid);
+         }
+@@ -1342,6 +1471,10 @@ static ggml_backend_i ggml_backend_rpc_interface = {
      /* .event_record            = */ ggml_backend_rpc_event_record,
      /* .event_wait              = */ ggml_backend_rpc_event_wait,
      /* .graph_optimize          = */ NULL,
@@ -2049,6 +2398,571 @@ index e4a84cb0c..127b964c1 100644
  };
  
  ggml_backend_buffer_type_t ggml_backend_rpc_buffer_type(const char * endpoint, uint32_t device) {
+@@ -1423,6 +1556,46 @@ void ggml_backend_rpc_get_device_memory(const char * endpoint, uint32_t device,
+     *total = response.total_mem;
+ }
+ 
++bool ggml_backend_rpc_park(const char * endpoint, const ggml_tensor * tensor, const ggml_rpc_park_req * req,
++                           const void * data_in, void * data_out, ggml_rpc_park_rsp * rsp) {
++    std::shared_ptr<rpc_dispatcher> dispatcher;
++    if (tensor != nullptr) {
++        if (tensor->buffer == nullptr || !ggml_backend_buffer_is_rpc(tensor->buffer)) {
++            return false;
++        }
++        dispatcher = ((ggml_backend_rpc_buffer_context *) tensor->buffer->context)->dispatcher;
++    } else if (endpoint != nullptr) {
++        dispatcher = get_dispatcher(endpoint);
++    }
++    if (!dispatcher || !dispatcher->park) {
++        return false;
++    }
++    const bool has_in  = req->op == GGML_RPC_PARK_WRITE_DATA;
++    const bool has_out = req->op == GGML_RPC_PARK_READ_DATA || req->op == GGML_RPC_PARK_LIST || req->op == GGML_RPC_PARK_LIST_FILES;
++    if ((has_in || has_out) && (req->size > GGML_RPC_PARK_MAX_DATA || (has_in ? data_in : data_out) == nullptr)) {
++        return false;
++    }
++    const size_t in_size = sizeof(rpc_msg_park_req) + (has_in ? req->size : 0);
++    std::shared_ptr<uint8_t> input(new uint8_t[in_size], std::default_delete<uint8_t[]>());
++    rpc_msg_park_req head;
++    memset(&head, 0, sizeof(head));
++    head.req    = *req;
++    head.tensor = serialize_tensor(tensor);
++    memcpy(input.get(), &head, sizeof(head));
++    if (has_in) {
++        memcpy(input.get() + sizeof(head), data_in, req->size);
++    }
++    if (!has_out) {
++        dispatcher->send(RPC_CMD_PARK, input, in_size, nullptr, 0, rsp, sizeof(*rsp));
++        return true;
++    }
++    std::vector<uint8_t> output(sizeof(*rsp) + req->size);
++    dispatcher->send(RPC_CMD_PARK, input, in_size, nullptr, 0, output.data(), output.size());
++    memcpy(rsp, output.data(), sizeof(*rsp));
++    memcpy(data_out, output.data() + sizeof(*rsp), req->size);
++    return true;
++}
++
+ // RPC server-side implementation
+ 
+ class rpc_server {
+@@ -1435,6 +1608,9 @@ public:
+     ~rpc_server();
+ 
+     void hello(rpc_msg_hello_rsp & response);
++    bool graph_free(const rpc_msg_graph_free_req & request);
++    bool park_cmd(const rpc_msg_park_req & request, size_t payload_size, ggml_rpc_park_rsp & response, size_t & out_size);
++    uint8_t * park_buffer() { return park.buffer(); }
+     bool alloc_buffer(const rpc_msg_alloc_buffer_req & request, rpc_msg_alloc_buffer_rsp & response);
+     bool get_alignment(const rpc_msg_get_alignment_req & request, rpc_msg_get_alignment_rsp & response);
+     bool get_max_size(const rpc_msg_get_max_size_req & request, rpc_msg_get_max_size_rsp & response);
+@@ -1467,7 +1643,7 @@ private:
+     void comm_free_device(uint32_t dev_id);
+     static bool comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tensors);
+     static bool comm_bootstrap_exchange(void * user_data, const void * send_buf, void * recv_buf, size_t size);
+-    bool get_cached_file(uint64_t hash, std::vector<uint8_t> & data);
++    bool get_cached_file(uint64_t hash, size_t max_size, std::vector<uint8_t> & data);
+     ggml_tensor * deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor);
+     ggml_tensor * create_node(uint64_t id,
+                               struct ggml_context * ctx,
+@@ -1505,6 +1681,8 @@ private:
+     std::vector<comm_state> comm_states;
+     // SET_TENSOR data is received in chunks through this buffer
+     std::vector<uint8_t> set_tensor_buf;
++    // PS5LM device parking: the files this client parks here
++    ggml_rpc_park::store park;
+ };
+ 
+ void rpc_server::hello(rpc_msg_hello_rsp & response) {
+@@ -1512,6 +1690,12 @@ void rpc_server::hello(rpc_msg_hello_rsp & response) {
+     response.minor = RPC_PROTO_MINOR_VERSION;
+     response.patch = RPC_PROTO_PATCH_VERSION;
+     response.flags = cache_dir ? RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH : 0;
++    if (std::getenv("GGML_RPC_NO_GRAPH_FREE") == nullptr) {
++        response.flags |= RPC_FEATURE_GRAPH_FREE;
++    }
++    if (park.enabled()) {
++        response.flags |= RPC_FEATURE_PARK;
++    }
+     LOG_DBG("[%s] version: %d.%d.%d\n", __func__, response.major, response.minor, response.patch);
+ }
+ 
+@@ -1806,11 +1990,38 @@ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
+         uint64_t hash = fnv_hash(data.data(), size);
+         char hash_str[17];
+         snprintf(hash_str, sizeof(hash_str), "%016" PRIx64, hash);
+-        // save to cache_dir/hash_str
++        // save to cache_dir/hash_str: written under a temporary name and renamed
++        // once whole, so a cut write (a full disk, a crash, power lost) never
++        // leaves a file that names a tensor it does not hold
+         fs::path cache_file = fs::path(cache_dir) / hash_str;
+-        std::ofstream ofs(cache_file, std::ios::binary);
+-        ofs.write((const char *)data.data(), size);
+-        LOG_INFO("[%s] saved to '%s'\n", __func__, cache_file.string().c_str());
++        char part_str[48];
++        snprintf(part_str, sizeof(part_str), "%s.%016" PRIx64 ".part", hash_str,
++                 (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count());
++        fs::path part_file = fs::path(cache_dir) / part_str;
++        std::error_code ec;
++        int written = 0;
++        if (ps5lm_rpc_cache_write) {
++            written = ps5lm_rpc_cache_write(part_file.string().c_str(), data.data(), size);
++        } else {
++            std::ofstream ofs(part_file, std::ios::binary);
++            ofs.write((const char *)data.data(), size);
++            ofs.close();
++            written = ofs ? 1 : 0;
++        }
++        if (written == 1) {
++            fs::rename(part_file, cache_file, ec);
++        } else {
++            ec = std::make_error_code(std::errc::io_error);
++        }
++        if (ec) {
++            const std::string why = ec.message();
++            fs::remove(part_file, ec);
++            if (written != -1) {
++                LOG_ERROR("[%s] could not save '%s' (%s); not cached\n", __func__, cache_file.string().c_str(), why.c_str());
++            }
++        } else {
++            LOG_INFO("[%s] saved to '%s'\n", __func__, cache_file.string().c_str());
++        }
+         ggml_backend_tensor_set(tensor, data.data(), offset, size);
+         return true;
+     }
+@@ -1893,7 +2104,7 @@ bool rpc_server::set_tensor_2d(const std::vector<uint8_t> & input) {
+     return true;
+ }
+ 
+-bool rpc_server::get_cached_file(uint64_t hash, std::vector<uint8_t> & data) {
++bool rpc_server::get_cached_file(uint64_t hash, size_t max_size, std::vector<uint8_t> & data) {
+     if (!cache_dir) {
+         return false;
+     }
+@@ -1904,12 +2115,31 @@ bool rpc_server::get_cached_file(uint64_t hash, std::vector<uint8_t> & data) {
+     if (!fs::exists(cache_file, ec)) {
+         return false;
+     }
+-    std::ifstream ifs(cache_file, std::ios::binary);
+-    ifs.seekg(0, std::ios::end);
+-    size_t size = ifs.tellg();
+-    ifs.seekg(0, std::ios::beg);
+-    data.resize(size);
+-    ifs.read((char *)data.data(), size);
++    // used only when it holds what the client hashed: a file cut short, changed,
++    // or bigger than the room in the tensor's buffer is a miss and is dropped
++    // (the client then sends the data, and it is saved again)
++    const uintmax_t size = fs::file_size(cache_file, ec);
++    FILE * f = std::fopen(cache_file.string().c_str(), "rb");
++    if (f == nullptr) {
++        return false;   // gone since (a cache kept to a size dropped it): a miss
++    }
++    // in 8 MiB reads: a PS5 title's every read call takes about 1.4 ms, so a
++    // stream's small reads came to about 120 MB/s, and 8 MiB ones read 2 GB/s
++    std::setvbuf(f, nullptr, _IOFBF, 8u << 20);
++    bool ok = !ec && size > 0 && size <= max_size;
++    if (ok) {
++        data.resize((size_t) size);
++        ok = std::fread(data.data(), 1, data.size(), f) == data.size() && fnv_hash(data.data(), data.size()) == hash;
++    }
++    std::fclose(f);
++    if (!ok) {
++        LOG_ERROR("[%s] '%s' does not hold the tensor it names; dropped\n", __func__, cache_file.string().c_str());
++        data.clear();
++        fs::remove(cache_file, ec);
++        return false;
++    }
++    // the time of its last use, so a cache kept to a size can drop the least recently used
++    fs::last_write_time(cache_file, fs::file_time_type::clock::now(), ec);
+     return true;
+ }
+ 
+@@ -1930,8 +2160,13 @@ bool rpc_server::set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rp
+         return false;
+     }
+ 
++    // the most a cached file can hold: from the tensor's data to the end of its
++    // buffer (the bounds are checked again below)
++    const size_t buf_start = (size_t) ggml_backend_buffer_get_base(tensor->buffer);
++    const size_t buf_end   = buf_start + ggml_backend_buffer_get_size(tensor->buffer);
++    const size_t dst       = request.tensor.data + request.offset;
+     std::vector<uint8_t> cached_file;
+-    if (!get_cached_file(request.hash, cached_file)) {
++    if (!get_cached_file(request.hash, dst >= buf_start && dst < buf_end ? buf_end - dst : 0, cached_file)) {
+         LOG_DBG2("[%s] tensor: %s, offset: %" PRIu64 ", hash: 0x%" PRIx64 ", cache miss\n",
+                 __func__, rpc_log_format_tensor(tensor).c_str(), request.offset, request.hash);
+         response.result = 0;
+@@ -2290,6 +2525,168 @@ bool rpc_server::graph_recompute(const rpc_msg_graph_recompute_req & request) {
+     return true;
+ }
+ 
++// The client will not compute this graph again (it re-sends one it does want).
++// An unknown uid is not an error: a full cache or a freed buffer may have dropped it.
++bool rpc_server::graph_free(const rpc_msg_graph_free_req & request) {
++    if (request.device >= backends.size()) {
++        return false;
++    }
++    // a compute still running may be reading the graph
++    sync_all_backends();
++    const size_t n = stored_graphs[request.device].erase(request.uid);
++    LOG_DBG("[%s] device: %u, uid: %" PRIu64 ", %s\n", __func__, request.device, request.uid, n ? "freed" : "not held");
++    return true;
++}
++
++// PS5LM device parking (park.h). Every answer is a status: a park command that
++// fails does not drop the client. Tensor data moves between the device and the
++// file through the store's one buffer, PARK_BUF_SIZE at a time, so a save or a
++// load of any size takes no more memory than that. The bytes of WRITE_DATA come
++// in that buffer and the data of an answer leaves in it. False only for a request
++// whose answer would not have the size the client waits for.
++bool rpc_server::park_cmd(const rpc_msg_park_req & request, size_t payload_size, ggml_rpc_park_rsp & rsp, size_t & out_size) {
++    using namespace ggml_rpc_park;
++    ggml_rpc_park_req req = request.req;
++    req.key[sizeof(req.key) - 1]   = '\0';
++    req.file[sizeof(req.file) - 1] = '\0';
++    memset(&rsp, 0, sizeof(rsp));
++    out_size = 0;
++    const bool has_out = req.op == GGML_RPC_PARK_READ_DATA || req.op == GGML_RPC_PARK_LIST || req.op == GGML_RPC_PARK_LIST_FILES;
++    if (has_out) {
++        if (req.size > PARK_BUF_SIZE) {
++            return false;
++        }
++        out_size = req.size;
++        memset(park.buffer(), 0, out_size);
++    }
++    const auto done = [&](int status, const std::string & text) {
++        rsp.status = status;
++        snprintf(rsp.msg, sizeof(rsp.msg), "%s", text.c_str());
++        return true;
++    };
++    if (!park.enabled()) {
++        return done(GGML_RPC_PARK_BAD, "this worker has no folder for parked state");
++    }
++    uint8_t * buf = park.buffer();
++    switch (req.op) {
++        case GGML_RPC_PARK_STAT: {
++            park.stat(rsp.v[0], rsp.v[1], rsp.v[2], rsp.v[3]);
++            return true;
++        }
++        case GGML_RPC_PARK_LIST: {
++            const auto keys = park.keys();
++            auto * out = (ggml_rpc_park_key_entry *) buf;
++            const size_t room = out_size / sizeof(*out);
++            size_t n = 0;
++            for (size_t i = req.arg; i < keys.size() && n < room; i++, n++) {
++                snprintf(out[n].key, sizeof(out[n].key), "%s", keys[i].name.c_str());
++                out[n].bytes   = keys[i].bytes;
++                out[n].n_files = keys[i].n_files;
++                out[n].mtime   = keys[i].mtime;
++            }
++            rsp.v[0] = n;
++            rsp.v[1] = keys.size();
++            return true;
++        }
++        case GGML_RPC_PARK_LIST_FILES: {
++            if (!name_ok(req.key, sizeof(req.key), sizeof(req.key) - 1)) {
++                return done(GGML_RPC_PARK_BAD, "invalid key");
++            }
++            const auto files = park.files(req.key);
++            auto * out = (ggml_rpc_park_file_entry *) buf;
++            const size_t room = out_size / sizeof(*out);
++            size_t n = 0;
++            for (size_t i = req.arg; i < files.size() && n < room; i++, n++) {
++                snprintf(out[n].file, sizeof(out[n].file), "%s", files[i].name.c_str());
++                out[n].bytes = files[i].bytes;
++                out[n].mtime = files[i].mtime;
++            }
++            rsp.v[0] = n;
++            rsp.v[1] = files.size();
++            return true;
++        }
++        case GGML_RPC_PARK_DELETE: {
++            return done(park.remove(req.key, req.file, rsp.v[0], rsp.v[1]), park.error());
++        }
++        case GGML_RPC_PARK_WRITE_BEGIN: {
++            uint32_t n_pruned = 0;
++            const int status = park.write_begin(req.key, req.file, req.size, n_pruned);
++            rsp.v[0] = n_pruned;
++            return done(status, park.error());
++        }
++        case GGML_RPC_PARK_WRITE_DATA: {
++            if (payload_size != req.size) {
++                return done(GGML_RPC_PARK_BAD, "WRITE_DATA without its bytes");
++            }
++            return done(park.write(buf, payload_size), park.error());
++        }
++        case GGML_RPC_PARK_WRITE_COMMIT: {
++            return done(park.write_commit(rsp.v[0], rsp.v[1]), park.error());
++        }
++        case GGML_RPC_PARK_WRITE_ABORT: {
++            park.write_abort();
++            return true;
++        }
++        case GGML_RPC_PARK_READ_BEGIN: {
++            return done(park.read_begin(req.key, req.file, req.offset, rsp.v[0]), park.error());
++        }
++        case GGML_RPC_PARK_READ_DATA: {
++            const int status = park.read(buf, req.size);
++            if (status != GGML_RPC_PARK_OK) {
++                memset(buf, 0, out_size);
++            }
++            return done(status, park.error());
++        }
++        case GGML_RPC_PARK_READ_END: {
++            return done(park.read_end(rsp.v[0], rsp.v[1]), park.error());
++        }
++        case GGML_RPC_PARK_WRITE_TENSOR:
++        case GGML_RPC_PARK_READ_TENSOR: {
++            // a compute still running may be writing the tensor
++            sync_all_backends();
++            struct ggml_init_params params {
++                /*.mem_size   =*/ ggml_tensor_overhead(),
++                /*.mem_buffer =*/ NULL,
++                /*.no_alloc   =*/ true,
++            };
++            ggml_context_ptr ctx_ptr { ggml_init(params) };
++            GGML_ASSERT(ctx_ptr != nullptr);
++            ggml_tensor * tensor = deserialize_tensor(ctx_ptr.get(), &request.tensor);
++            if (tensor == nullptr || tensor->buffer == nullptr) {
++                return done(GGML_RPC_PARK_BAD, "not a tensor of this worker");
++            }
++            const size_t p0 = (size_t) ggml_backend_buffer_get_base(tensor->buffer);
++            const size_t p1 = p0 + ggml_backend_buffer_get_size(tensor->buffer);
++            if (request.tensor.data + req.offset < p0 || request.tensor.data + req.offset >= p1 ||
++                req.size > (p1 - request.tensor.data - req.offset)) {
++                return done(GGML_RPC_PARK_BAD, "tensor range out of its buffer");
++            }
++            const bool writing = req.op == GGML_RPC_PARK_WRITE_TENSOR;
++            for (uint64_t at = 0; at < req.size; ) {
++                const size_t n = (size_t) std::min<uint64_t>(PARK_BUF_SIZE, req.size - at);
++                int status;
++                if (writing) {
++                    ggml_backend_tensor_get(tensor, buf, req.offset + at, n);
++                    status = park.write(buf, n);
++                } else {
++                    status = park.read(buf, n);
++                    if (status == GGML_RPC_PARK_OK) {
++                        ggml_backend_tensor_set(tensor, buf, req.offset + at, n);
++                    }
++                }
++                if (status != GGML_RPC_PARK_OK) {
++                    return done(status, park.error());
++                }
++                at += n;
++            }
++            rsp.v[0] = req.size;
++            return true;
++        }
++        default:
++            return done(GGML_RPC_PARK_BAD, "unknown park command");
++    }
++}
++
+ // graph compute is asynchronous; commands that read or write buffer data synchronize first
+ void rpc_server::sync_all_backends() {
+     for (ggml_backend_t backend : backends) {
+@@ -2334,6 +2731,12 @@ static bool comm_caps_handshake(const socket_ptr & peer, bool recv_first) {
+ // so it gets the same transport upgrades (e.g. RDMA).
+ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_init_rsp & response) {
+     response.ok = 0;
++    // PS5LM layer fleets do not use pairwise allreduce. Enforce this on the
++    // server as well as the client: COMM_INIT otherwise opens an extra wildcard
++    // listener or connects to a peer chosen by the RPC caller.
++    if (std::getenv("GGML_RPC_NO_COMM") != nullptr) {
++        return true;
++    }
+     if (request.device >= backends.size() || request.world < 2 || request.rank >= request.world) {
+         return true;
+     }
+@@ -2370,7 +2773,8 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
+             state.peers[peer_rank - 1] = std::move(peer);
+         }
+     } else {
+-        const std::string host(request.host, strnlen(request.host, sizeof(request.host)));
++        const char * host_end = std::find(request.host, request.host + sizeof(request.host), '\0');
++        const std::string host(request.host, host_end);
+         socket_ptr peer;
+         // rank 0 may not be listening yet, retry for a few seconds
+         for (int i = 0; i < 100 && peer == nullptr; i++) {
+@@ -2929,6 +3333,46 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
+                 }
+                 break;
+             }
++            case RPC_CMD_GRAPH_FREE: {
++                rpc_msg_graph_free_req request;
++                if (!recv_msg(sock, &request, sizeof(request))) {
++                    return;
++                }
++                if (!server.graph_free(request)) {
++                    return;
++                }
++                break;
++            }
++            case RPC_CMD_PARK: {
++                // not recv_msg: the bytes of a WRITE_DATA go straight to the park buffer
++                uint64_t size;
++                if (!sock->recv_data(&size, sizeof(size))) {
++                    return;
++                }
++                if (size < sizeof(rpc_msg_park_req) || size - sizeof(rpc_msg_park_req) > GGML_RPC_PARK_MAX_DATA) {
++                    LOG_ERROR("PARK request of %" PRIu64 " bytes\n", size);
++                    return;
++                }
++                rpc_msg_park_req request;
++                if (!sock->recv_data(&request, sizeof(request))) {
++                    return;
++                }
++                const size_t payload_size = size - sizeof(request);
++                if (payload_size > 0 && !sock->recv_data(server.park_buffer(), payload_size)) {
++                    return;
++                }
++                ggml_rpc_park_rsp response;
++                size_t out_size = 0;
++                if (!server.park_cmd(request, payload_size, response, out_size)) {
++                    return;
++                }
++                const uint64_t response_size = sizeof(response) + out_size;
++                if (!sock->send_data(&response_size, sizeof(response_size)) || !sock->send_data(&response, sizeof(response)) ||
++                    (out_size > 0 && !sock->send_data(server.park_buffer(), out_size)) || !sock->flush()) {
++                    return;
++                }
++                break;
++            }
+             case RPC_CMD_COMM_INIT: {
+                 rpc_msg_comm_init_req request;
+                 if (!recv_msg(sock, &request, sizeof(request))) {
+@@ -3113,7 +3557,19 @@ static ggml_backend_buffer_type_t ggml_backend_rpc_device_get_buffer_type(ggml_b
+ 
+ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+     GGML_UNUSED(dev);
+-    GGML_UNUSED(op);
++    // PS5LM: this answers for a device it does not ask, so llama.cpp's probe of flash attention
++    // over K/V rows (ggml_flash_attn_ext_rows, src[5]) found it "supported" on every RPC device
++    // and sent it to workers whose backend has no such kernel: ggml-vulkan refuses it in its own
++    // supports_op, and the RPC server computes what it is sent without asking. Not offered over
++    // RPC, so a context on RPC devices keeps the dense mask (GGML_RPC_KV_ROWS=1 offers it again,
++    // for workers known to have it).
++    if (op->op == GGML_OP_FLASH_ATTN_EXT && op->src[5] != nullptr) {
++        static const bool kv_rows = [] {
++            const char * e = getenv("GGML_RPC_KV_ROWS");
++            return e != nullptr && atoi(e) != 0;
++        }();
++        return kv_rows;
++    }
+     //TODO: call the remote backend and cache the results
+     return true;
+ }
+@@ -3337,6 +3793,9 @@ static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const ch
+     if (std::strcmp(name, "ggml_backend_rpc_start_server") == 0) {
+         return (void *)ggml_backend_rpc_start_server;
+     }
++    if (std::strcmp(name, "ggml_backend_rpc_park") == 0) {
++        return (void *)ggml_backend_rpc_park;
++    }
+     if (std::strcmp(name, "ggml_backend_comm_init") == 0) {
+         return (void *)ggml_backend_rpc_comm_init;
+     }
+diff --git a/ggml/src/ggml-rpc/transport.cpp b/ggml/src/ggml-rpc/transport.cpp
+index c7d9f5321..663affd87 100644
+--- a/ggml/src/ggml-rpc/transport.cpp
++++ b/ggml/src/ggml-rpc/transport.cpp
+@@ -560,8 +560,15 @@ bool socket_t::impl::send_data(const void * data, size_t size) {
+     size_t bytes_sent = 0;
+     while (bytes_sent < size) {
+         size_t size_to_send = std::min(size - bytes_sent, MAX_CHUNK_SIZE);
+-        ssize_t n = send(fd, (const char *)data + bytes_sent, size_to_send, 0);
+-        if (n < 0) {
++        // PS5LM: a disconnected controller must not kill the title with
++        // SIGPIPE. BSDs without MSG_NOSIGNAL use SO_NOSIGPIPE below.
++#ifdef MSG_NOSIGNAL
++        const int flags = MSG_NOSIGNAL;
++#else
++        const int flags = 0;
++#endif
++        ssize_t n = send(fd, (const char *)data + bytes_sent, size_to_send, flags);
++        if (n <= 0) {
+             LOG_ERROR("send failed (bytes_sent=%zu, size_to_send=%zu)\n",
+                            bytes_sent, size_to_send);
+             return false;
+@@ -712,6 +719,11 @@ static bool is_valid_fd(sockfd_t sockfd) {
+ 
+ static bool set_no_delay(sockfd_t sockfd) {
+     int flag = 1;
++#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
++    if (setsockopt(sockfd, SOL_SOCKET, SO_NOSIGPIPE, (char *)&flag, sizeof(int)) != 0) {
++        return false;
++    }
++#endif
+     // set TCP_NODELAY to disable Nagle's algorithm
+     int ret = setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, (char *)&flag, sizeof(int));
+     return ret == 0;
+@@ -739,6 +751,7 @@ socket_ptr socket_t::accept() {
+ socket_ptr socket_t::create_server(const char * host, int port) {
+     auto sockfd = socket(AF_INET, SOCK_STREAM, 0);
+     if (!is_valid_fd(sockfd)) {
++        LOG_ERROR("Failed to open a socket: %s\n", strerror(errno));
+         return nullptr;
+     }
+     if (!set_reuse_addr(sockfd)) {
+@@ -749,15 +762,21 @@ socket_ptr socket_t::create_server(const char * host, int port) {
+         LOG_ERROR("Invalid host address: %s\n", host);
+         return nullptr;
+     }
+-    struct sockaddr_in serv_addr;
++    struct sockaddr_in serv_addr = {};
++#if defined(__FreeBSD__) || defined(__APPLE__)
++    // The PS5's BSD socket ABI includes this byte before sin_family.
++    serv_addr.sin_len = sizeof(serv_addr);
++#endif
+     serv_addr.sin_family = AF_INET;
+     serv_addr.sin_addr.s_addr = inet_addr(host);
+     serv_addr.sin_port = htons(port);
+ 
+     if (bind(sockfd, (struct sockaddr *) &serv_addr, sizeof(serv_addr)) < 0) {
++        LOG_ERROR("Failed to bind %s:%d: %s\n", host, port, strerror(errno));
+         return nullptr;
+     }
+     if (listen(sockfd, 1) < 0) {
++        LOG_ERROR("Failed to listen on %s:%d: %s\n", host, port, strerror(errno));
+         return nullptr;
+     }
+     LOG_DBG("[%s] listening on %s:%d\n", __func__, host, port);
+@@ -773,7 +792,10 @@ socket_ptr socket_t::connect(const char * host, int port) {
+         LOG_ERROR("Failed to set TCP_NODELAY\n");
+         return nullptr;
+     }
+-    struct sockaddr_in addr;
++    struct sockaddr_in addr = {};
++#if defined(__FreeBSD__) || defined(__APPLE__)
++    addr.sin_len = sizeof(addr);
++#endif
+     addr.sin_family = AF_INET;
+     addr.sin_port = htons(port);
+     struct hostent * server = gethostbyname(host);
+@@ -785,6 +807,24 @@ socket_ptr socket_t::connect(const char * host, int port) {
+     if (::connect(sockfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+         return nullptr;
+     }
++#if defined(__linux__)
++    // PS5LM context study 2026-11-15: keep an idle connection alive. A host behind a NAT (WSL2) loses its
++    // connection to the worker after about half an hour without traffic, and the next request aborts the server.
++    // Probe after GGML_RPC_KEEPALIVE_S seconds idle (default 60, 0 = off), then every 20 s, give up after 6 misses.
++    {
++        const char * e = getenv("GGML_RPC_KEEPALIVE_S");
++        const int idle = e ? atoi(e) : 60;
++        if (idle > 0) {
++            int on = 1, intvl = 20, cnt = 6;
++            if (setsockopt(sockfd, SOL_SOCKET, SO_KEEPALIVE, (char *) &on, sizeof(on)) != 0 ||
++                setsockopt(sockfd, IPPROTO_TCP, TCP_KEEPIDLE, (char *) &idle, sizeof(idle)) != 0 ||
++                setsockopt(sockfd, IPPROTO_TCP, TCP_KEEPINTVL, (char *) &intvl, sizeof(intvl)) != 0 ||
++                setsockopt(sockfd, IPPROTO_TCP, TCP_KEEPCNT, (char *) &cnt, sizeof(cnt)) != 0) {
++                LOG_ERROR("Failed to set TCP keepalive (continuing without it)\n");
++            }
++        }
++    }
++#endif
+     LOG_DBG("[%s] connected to %s:%d\n", __func__, host, port);
+     return socket_ptr(new socket_t(std::make_unique<impl>(sockfd)));
+ }
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
 index 778d012bc..e25bb57bf 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
