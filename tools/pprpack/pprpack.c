@@ -481,9 +481,12 @@ static int load_donor_from_fd(int fd, uint64_t file_size, donor_t *d,
     free(m18_plain);
 
     const tlv_rec_t *r_file = tlv_find(recs, rcnt, "file", 0);
+    /* gitt/gith are git tree/hash metadata passed through to the output unchanged.
+     * fpkg-built donors omit them and the console installs such pkgs fine, so treat
+     * them as optional: absent -> not emitted in the output. */
     const tlv_rec_t *r_gitt = tlv_find(recs, rcnt, "gitt", 0);
     const tlv_rec_t *r_gith = tlv_find(recs, rcnt, "gith", 0);
-    if (!r_file || r_file->len < 72 || !r_gitt || !r_gith) {
+    if (!r_file || r_file->len < 72) {
         fprintf(stderr, "Malformed naps_meta_18.dat\n");
         tlv_free_all(recs, rcnt); free(si_buf); return -1;
     }
@@ -500,10 +503,15 @@ static int load_donor_from_fd(int fd, uint64_t file_size, donor_t *d,
         tlv_free_all(recs, rcnt); free(si_buf); return -1;
     }
 
-    d->sz_gitt = r_gitt->len; d->gitt = (uint8_t *)xmalloc(d->sz_gitt);
-    memcpy(d->gitt, r_gitt->data, d->sz_gitt);
-    d->sz_gith = r_gith->len; d->gith = (uint8_t *)xmalloc(d->sz_gith);
-    memcpy(d->gith, r_gith->data, d->sz_gith);
+    /* gitt/gith optional (see above): absent -> NULL/0, not emitted in the output. */
+    if (r_gitt) {
+        d->sz_gitt = r_gitt->len; d->gitt = (uint8_t *)xmalloc(d->sz_gitt);
+        memcpy(d->gitt, r_gitt->data, d->sz_gitt);
+    }
+    if (r_gith) {
+        d->sz_gith = r_gith->len; d->gith = (uint8_t *)xmalloc(d->sz_gith);
+        memcpy(d->gith, r_gith->data, d->sz_gith);
+    }
 
     if (out_crc_buf && out_crc_len) {
         const uint8_t *cp = NULL; size_t cl = 0;
@@ -2219,8 +2227,10 @@ static int build_ppr_pkg(
     tlv_append(&plain18, "pgil", 1, m300_b, 48);
     tlv_append(&plain18, "pgpi", 1, m300_b, 48);
     tlv_append(&plain18, "pgpu", 1, m300_b, 48);
-    tlv_append(&plain18, "gitt", 1, donor->gitt, donor->sz_gitt);
-    tlv_append(&plain18, "gith", 1, donor->gith, donor->sz_gith);
+    /* gitt/gith: emit only when the donor had them (mirrors the known-good fpkg donor,
+     * which installs and runs with no gitt/gith TLVs at all). */
+    if (donor->gitt) tlv_append(&plain18, "gitt", 1, donor->gitt, donor->sz_gitt);
+    if (donor->gith) tlv_append(&plain18, "gith", 1, donor->gith, donor->sz_gith);
     size_t pad_rem = (16 - ((plain18.len + 16) % 16)) % 16;
     uint8_t zpad[16]; memset(zpad, 0, sizeof(zpad));
     tlv_append(&plain18, "zero", 1, zpad, pad_rem);
