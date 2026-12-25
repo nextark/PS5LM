@@ -1,0 +1,174 @@
+From de0620d61c7c75ecb94ea0585b088f0f727ddaf2 Mon Sep 17 00:00:00 2001
+From: Nundol <nundol@local>
+Date: Sat, 12 Dec 2026 21:53:14 +0900
+Subject: [PATCH] moe-cache: water-fill minimum ubatch slots per layout group
+ (0093)
+
+---
+ src/llama-moe-cache.cpp | 140 ++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 127 insertions(+), 13 deletions(-)
+
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index cb35dec..8a6e8c3 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -726,16 +726,121 @@ struct llama_moe_cache::impl {
+             }
+             write_trace_header(split_sum);
+         }
++        // two-pass water-filling per device so non-uniform quants (e.g. GSQ-RCO with 1-layer layout groups)
++        // get enough minimum slots for a full ubatch before distributing remaining cache proportionally
++        for (size_t id = 0; id < devices.size(); ++id) {
++            const device & d = devices[id];
++            if (d.host_bytes == 0) {
++                continue;
++            }
++            const size_t dev_budget = (size_t) ((double) size*d.split/split_sum);
++
++            // find highest uniform floor (full ubatch, 16-token ubatch, or 1 token) that fits all groups on this device
++            const int64_t floor_tokens_candidates[] = { max_batch, 16, 1 };
++            int64_t chosen_floor_tokens = 0;
++            size_t  chosen_min_sum      = 0;
++            for (int64_t ft : floor_tokens_candidates) {
++                size_t min_sum = 0;
++                for (const group & g : groups) {
++                    if (g.id != (int32_t) id) {
++                        continue;
++                    }
++                    const int32_t n_expert  = g.ref[0]->ne[2];
++                    const int32_t max_slots = (int32_t) g.layers.size()*n_expert;
++                    const int32_t min_slots = std::min<int32_t>(max_slots, (int32_t) std::min<int64_t>(ft*n_expert_used, n_expert));
++                    min_sum += alloc_size(g, min_slots);
++                }
++                if (min_sum <= dev_budget) {
++                    chosen_floor_tokens = ft;
++                    chosen_min_sum      = min_sum;
++                    break;
++                }
++            }
++
++            if (chosen_floor_tokens > 0) {
++                for (group & g : groups) {
++                    if (g.id != (int32_t) id) {
++                        continue;
++                    }
++                    const int32_t n_expert  = g.ref[0]->ne[2];
++                    const int32_t max_slots = (int32_t) g.layers.size()*n_expert;
++                    g.n_slots = std::min<int32_t>(max_slots, (int32_t) std::min<int64_t>(chosen_floor_tokens*n_expert_used, n_expert));
++                }
++                size_t rem_budget = dev_budget - chosen_min_sum;
++                while (rem_budget > 0) {
++                    size_t uncapped_host_bytes = 0;
++                    for (const group & g : groups) {
++                        if (g.id != (int32_t) id) {
++                            continue;
++                        }
++                        const int32_t max_slots = (int32_t) g.layers.size()*g.ref[0]->ne[2];
++                        if (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) - alloc_size(g, g.n_slots) <= rem_budget) {
++                            uncapped_host_bytes += g.host_bytes;
++                        }
++                    }
++                    if (uncapped_host_bytes == 0) {
++                        break;
++                    }
++                    size_t used_round = 0;
++                    for (group & g : groups) {
++                        if (g.id != (int32_t) id) {
++                            continue;
++                        }
++                        const int32_t max_slots = (int32_t) g.layers.size()*g.ref[0]->ne[2];
++                        if (g.n_slots >= max_slots) {
++                            continue;
++                        }
++                        const size_t base_bytes  = alloc_size(g, g.n_slots);
++                        const size_t extra_share = (size_t) ((double) rem_budget * (double) g.host_bytes / (double) uncapped_host_bytes);
++                        const size_t cap_bytes   = base_bytes + std::min(extra_share, rem_budget - used_round);
++                        while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= cap_bytes) {
++                            g.n_slots++;
++                        }
++                        used_round += alloc_size(g, g.n_slots) - base_bytes;
++                    }
++                    if (used_round == 0) {
++                        // distribute any leftover budget one slot at a time to largest uncapped group
++                        bool added = false;
++                        for (group & g : groups) {
++                            if (g.id != (int32_t) id) {
++                                continue;
++                            }
++                            const int32_t max_slots = (int32_t) g.layers.size()*g.ref[0]->ne[2];
++                            if (g.n_slots < max_slots) {
++                                const size_t step = alloc_size(g, g.n_slots + 1) - alloc_size(g, g.n_slots);
++                                if (step <= rem_budget) {
++                                    g.n_slots++;
++                                    rem_budget -= step;
++                                    added = true;
++                                }
++                            }
++                        }
++                        if (!added) {
++                            break;
++                        }
++                    } else {
++                        rem_budget -= used_round;
++                    }
++                }
++            } else {
++                for (group & g : groups) {
++                    if (g.id != (int32_t) id) {
++                        continue;
++                    }
++                    const int32_t n_expert  = g.ref[0]->ne[2];
++                    const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
++                    const int32_t max_slots = (int32_t) g.layers.size()*n_expert;
++                    while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
++                        g.n_slots++;
++                    }
++                }
++            }
++        }
++
+         std::vector<size_t> n_tensors(devices.size(), 0);
+         size_t n_tensors_host = 0;
+         for (group & g : groups) {
+-            const device & d = devices[g.id];
+-            const int32_t n_expert  = g.ref[0]->ne[2];
+-            const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
+-            const int32_t max_slots = g.layers.size()*n_expert;
+-            while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
+-                g.n_slots++;
+-            }
++            const int32_t n_expert = g.ref[0]->ne[2];
+             if (g.n_slots < n_expert_used) {
+                 if (get_stream_src(g.ref[0], nullptr)) {
+                     throw std::runtime_error(format("the MoE cache is too small for the experts left on disk (--moe-stream): %zu layers get %d slots and one token uses %d, "
+@@ -1176,12 +1281,21 @@ struct llama_moe_cache::impl {
+     // the smallest cache size, in MiB as --moe-cache-mib takes it, that gives each group the slots of a ubatch of n_tokens tokens
+     size_t min_size_mib(int64_t n_tokens) const {
+         double res = 0.0;
+-        for (const group & g : groups) {
+-            const device & d = devices[g.id];
+-            const int32_t n_slots = (int32_t) std::min<int64_t>(n_tokens*n_expert_used, g.ref[0]->ne[2]);
+-            // the share of the budget that the group gets, see the constructor
+-            const double share = d.split/split_sum*g.host_bytes/d.host_bytes;
+-            res = std::max(res, (alloc_size(g, n_slots) + 1)/share);
++        for (size_t id = 0; id < devices.size(); ++id) {
++            const device & d = devices[id];
++            if (d.host_bytes == 0 || d.split <= 0.0) {
++                continue;
++            }
++            size_t dev_min = 0;
++            for (const group & g : groups) {
++                if (g.id != (int32_t) id) {
++                    continue;
++                }
++                const int32_t n_slots = (int32_t) std::min<int64_t>(n_tokens*n_expert_used, g.ref[0]->ne[2]);
++                dev_min += alloc_size(g, n_slots);
++            }
++            const double dev_share = d.split/split_sum;
++            res = std::max(res, (double)(dev_min + 1)/dev_share);
+         }
+         return (size_t) std::ceil(res/1024.0/1024.0);
+     }
+-- 
+2.50.1 (Apple Git-155)
+
